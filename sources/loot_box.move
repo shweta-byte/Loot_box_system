@@ -108,7 +108,17 @@ module loot_box::loot_box {
         // 2. Create empty treasury Coin<T>
         // 3. Share the GameConfig object
         // 4. Create AdminCap and transfer to tx sender
-        abort 0
+        let config = GameConfig<T> {
+            id: object::new(ctx),
+            common_weight: DEFAULT_COMMON_WEIGHT,
+            rare_weight: DEFAULT_RARE_WEIGHT,
+            epic_weight: DEFAULT_EPIC_WEIGHT,
+            legendary_weight: DEFAULT_LEGENDARY_WEIGHT,
+            loot_box_price: DEFAULT_LOOT_BOX_PRICE,
+            treasury: coin::zero<T>(ctx),
+        };
+        transfer::share_object(config);
+        transfer::public_transfer(AdminCap { id: object::new(ctx) }, ctx.sender());
     }
 
     /// Purchase a loot box by paying the required token amount
@@ -123,16 +133,41 @@ module loot_box::loot_box {
     /// 
     /// # Returns
     /// * `LootBox` - An unopened loot box object
+    #[allow(lint(self_transfer))]
     public fun purchase_loot_box<T>(
         config: &mut GameConfig<T>,
-        payment: Coin<T>,
+        mut payment: Coin<T>,
         ctx: &mut TxContext
     ): LootBox {
         // TODO: Implement loot box purchase
         // 1. Verify payment amount >= loot_box_price
         // 2. Add payment to treasury
         // 3. Create and return new LootBox object
-        abort 0
+        
+        // 1. Verify payment amount >= loot_box_price
+        let total_value = coin::value(&payment);
+        assert!(total_value >= config.loot_box_price, EInsufficientPayment);
+
+        // 2. Add payment to treasury
+        // Split the exact price from the payment coin
+        let paid_amount = coin::split(&mut payment, config.loot_box_price, ctx);
+        
+        // Join the paid amount into the treasury
+        // If your treasury is Coin<T>:
+        coin::join(&mut config.treasury, paid_amount);
+
+        // 3. Handle change and return new LootBox
+        // If there's money left in the payment coin, send it back to the caller
+        if (coin::value(&payment) > 0) {
+            transfer::public_transfer(payment, tx_context::sender(ctx));
+        } else {
+            coin::destroy_zero(payment);
+        };
+
+        // Create and return the LootBox object
+        LootBox {
+            id: object::new(ctx),
+        }
     }
 
     /// Open a loot box and receive a random GameItem
@@ -168,7 +203,42 @@ module loot_box::loot_box {
         // 8. Transfer GameItem to sender
         //
         // WARNING: Never pass RandomGenerator as a function argument!
-        abort 0
+        // 1. Create a new RandomGenerator
+        let mut gen = random::new_generator(r, ctx);
+
+        // 2. Generate random number 0-99
+        let roll = random::generate_u8_in_range(&mut gen, 0, 99);
+
+        // 3. Determine rarity based on roll and weights
+        let rarity = determine_rarity(roll, config.common_weight, config.rare_weight, config.epic_weight);
+
+        // 4. Generate power level within rarity's range
+        let (min_power, max_power) = get_power_range(rarity);
+        let power = random::generate_u8_in_range(&mut gen, min_power, max_power);
+
+        // 5. Create GameItem with determined stats
+        let item = GameItem {
+            id: object::new(ctx),
+            name: generate_item_name(rarity),
+            rarity,
+            power,
+        };
+
+        // 6. Emit LootBoxOpened event
+        event::emit(LootBoxOpened {
+            item_id: object::id(&item),
+            rarity,
+            power,
+            owner: tx_context::sender(ctx),
+        });
+
+        // 7. Delete the loot box
+        // To delete an object, you must unpack its fields and delete the UID
+        let LootBox { id } = loot_box;
+        object::delete(id);
+
+        // 8. Transfer GameItem to sender
+        transfer::public_transfer(item, tx_context::sender(ctx));
     }
 
     /// Get the stats of a GameItem
@@ -180,7 +250,11 @@ module loot_box::loot_box {
     /// * `(String, u8, u8)` - Tuple of (name, rarity, power)
     public fun get_item_stats(item: &GameItem): (std::string::String, u8, u8) {
         // TODO: Return item's name, rarity tier, and power level
-        abort 0
+        (
+            item.name,    // This returns the String value
+            item.rarity,  // u8 has the 'copy' ability by default
+            item.power    // u8 has the 'copy' ability by default
+        )
     }
 
     /// Transfer a GameItem to another address
@@ -190,7 +264,9 @@ module loot_box::loot_box {
     /// * `recipient` - Address to receive the item
     public fun transfer_item(item: GameItem, recipient: address) {
         // TODO: Transfer the item to the recipient
-        abort 0
+        // Transfer the item to the recipient
+        // This consumes the 'item' and sends it to the new owner
+        transfer::public_transfer(item, recipient);
     }
 
     /// Burn (destroy) an unwanted GameItem
@@ -199,7 +275,12 @@ module loot_box::loot_box {
     /// * `item` - The GameItem to destroy
     public fun burn_item(item: GameItem) {
         // TODO: Delete/destroy the GameItem
-        abort 0
+        // Unpack the struct to access its internal fields
+        // Using '_' for name, rarity, and power because they are being discarded
+        let GameItem { id, name: _, rarity: _, power: _ } = item;
+        
+        // Explicitly delete the UID to reclaim storage and destroy the object
+        object::delete(id);
     }
 
     /// Update the rarity weights (admin only)
@@ -215,6 +296,10 @@ module loot_box::loot_box {
     /// * `epic` - New weight for Epic rarity
     /// * `legendary` - New weight for Legendary rarity
     public fun update_rarity_weights<T>(
+        // TODO: Implement weight update
+        // 1. Verify weights sum to 100
+        // 2. Update config with new weights
+        
         _admin: &AdminCap,
         config: &mut GameConfig<T>,
         common: u8,
@@ -222,13 +307,32 @@ module loot_box::loot_box {
         epic: u8,
         legendary: u8
     ) {
-        // TODO: Implement weight update
-        // 1. Verify weights sum to 100
-        // 2. Update config with new weights
-        abort 0
+        // 1. Verify weights sum to 100 [cite: 65]
+        assert!(common + rare + epic + legendary == 100, EInvalidWeights);
+
+        // 2. Update config with new weights [cite: 66, 67]
+        config.common_weight = common;
+        config.rare_weight = rare;
+        config.epic_weight = epic;
+        config.legendary_weight = legendary;
     }
 
     // ===== Helper Functions =====
+    #[test_only]
+    /// Helper function to create a GameItem for testing purposes
+    public fun create_item_for_testing(
+        name: std::string::String,
+        rarity: u8,
+        power: u8,
+        ctx: &mut TxContext
+    ): GameItem {
+        GameItem {
+            id: object::new(ctx),
+            name,
+            rarity,
+            power,
+        }
+    }
 
     /// Determine rarity tier based on random roll and weights
     /// 
@@ -246,7 +350,23 @@ module loot_box::loot_box {
         // Else if roll < common_weight + rare_weight -> RARITY_RARE
         // Else if roll < common_weight + rare_weight + epic_weight -> RARITY_EPIC
         // Else -> RARITY_LEGENDARY
-        abort 0
+        
+        // If roll is within the first threshold, return Common
+        if (roll < common_weight) {
+            RARITY_COMMON
+        } 
+        // If roll is within the second cumulative threshold, return Rare
+        else if (roll < (common_weight + rare_weight)) {
+            RARITY_RARE
+        } 
+        // If roll is within the third cumulative threshold, return Epic
+        else if (roll < (common_weight + rare_weight + epic_weight)) {
+            RARITY_EPIC
+        } 
+        // Otherwise, it falls into the remaining percentage for Legendary
+        else {
+            RARITY_LEGENDARY
+        }
     }
 
     /// Generate item name based on rarity
@@ -262,7 +382,16 @@ module loot_box::loot_box {
         // Rare -> "Rare Blade"
         // Epic -> "Epic Weapon"
         // Legendary -> "Legendary Artifact"
-        abort 0
+        
+        if (rarity == RARITY_COMMON) {
+            std::string::utf8(b"Common Sword")
+        } else if (rarity == RARITY_RARE) {
+            std::string::utf8(b"Rare Blade")
+        } else if (rarity == RARITY_EPIC) {
+            std::string::utf8(b"Epic Weapon")
+        } else {
+            std::string::utf8(b"Legendary Artifact")
+        }
     }
 
     /// Calculate power range based on rarity
@@ -278,7 +407,16 @@ module loot_box::loot_box {
         // Rare: 11-25
         // Epic: 26-40
         // Legendary: 41-50
-        abort 0
+        
+        if (rarity == RARITY_COMMON) {
+            (1, 10)
+        } else if (rarity == RARITY_RARE) {
+            (11, 25)
+        } else if (rarity == RARITY_EPIC) {
+            (26, 40)
+        } else {
+            (41, 50)
+        }
     }
 
     // ===== Getter Functions =====
